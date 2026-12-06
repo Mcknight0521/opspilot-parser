@@ -27,7 +27,7 @@ from odf.table import Table, TableRow, TableCell, CoveredTableCell
 from odf import teletype
 from odf.namespaces import TABLENS
 
-APP_VERSION = "4.4.0"
+APP_VERSION = "4.4.1"
 MAX_BYTES = 30 * 1024 * 1024
 SUPPORTED = ["pdf", "xlsx", "xls", "xlsm", "ods", "csv", "tsv", "txt"]
 
@@ -194,6 +194,19 @@ def parse_inventory_pdf(data: bytes, name: str):
         rows, reasons, raw = [], set(), 0
         for page_no, page in enumerate(pdf, start=1):
             blocks = page.get_text("blocks", sort=False)
+            words = page.get_text("words")
+            row_axis = 0 if page.rotation in (90, 270) else 1
+            column_axis = 1 - row_axis
+            sku_heading = next((w for w in words if w[4] == "單品編號"), None)
+
+            def table_heading(label):
+                matches = [w for w in words if w[4] == label]
+                if not matches or sku_heading is None:
+                    return None
+                return min(matches, key=lambda w: abs(w[row_axis] - sku_heading[row_axis]))
+
+            adjustment_heading = table_heading("調整日")
+            posting_heading = table_heading("過帳日")
             page_text = "\n".join(str(b[4]) for b in blocks)
             rm = REASON_RE.search(page_text)
             reason = rm.group(1) if rm else ""
@@ -220,10 +233,12 @@ def parse_inventory_pdf(data: bytes, name: str):
                     if item:
                         break
                 sku_lines = []
+                sku_block = None
                 for b in group:
                     lines = [x.strip() for x in str(b[4]).splitlines() if x.strip()]
                     if sku in lines:
                         sku_lines = lines
+                        sku_block = b
                         break
                 try:
                     si = sku_lines.index(sku)
@@ -248,15 +263,24 @@ def parse_inventory_pdf(data: bytes, name: str):
                         break
                 if unit is None:
                     continue
+                adjustment_date, posting_date = to_iso(dates[-1]), to_iso(dates[0])
+                if sku_block is not None and adjustment_heading and posting_heading:
+                    date_words = [w for w in words if DATE_DMY_RE.fullmatch(w[4])
+                                  and abs(w[row_axis] - sku_block[row_axis]) <= 2.5]
+                    if len(date_words) >= 2:
+                        adjustment_date = to_iso(min(date_words, key=lambda w: abs(
+                            w[column_axis] - adjustment_heading[column_axis]))[4])
+                        posting_date = to_iso(min(date_words, key=lambda w: abs(
+                            w[column_axis] - posting_heading[column_axis]))[4])
                 waste = round(-amount, 2) if (reason.startswith("E-") or reason.startswith("B-")) and amount < 0 else None
                 rows.append({
-                    "date": to_iso(dates[0]), "sku": sku, "item": item or en or sku, "englishName": en or None,
+                    "date": adjustment_date, "sku": sku, "item": item or en or sku, "englishName": en or None,
                     "qty": None, "sales": None, "waste": waste, "clearance": None,
                     "periodStart": period["start"], "periodEnd": period["end"],
                     "adjustmentReason": reason or "未辨識", "adjustmentQty": qty,
                     "adjustmentAmount": round(amount, 2), "unitCost": unit,
                     "stockBefore": stock_before, "stockAfter": stock_after, "detailCode": detail,
-                    "clearanceFlag": flag, "diffPct": diff, "ref": ref.group(0), "postDate": to_iso(dates[-1]),
+                    "clearanceFlag": flag, "diffPct": diff, "ref": ref.group(0), "postDate": posting_date,
                     "sourceType": "api-pdf-inventory-adjustment", "sourceFile": name, "sourcePage": page_no,
                 })
         if not rows:
