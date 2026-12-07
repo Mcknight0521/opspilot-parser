@@ -27,7 +27,7 @@ from odf.table import Table, TableRow, TableCell, CoveredTableCell
 from odf import teletype
 from odf.namespaces import TABLENS
 
-APP_VERSION = "4.4.2"
+APP_VERSION = "4.4.3"
 MAX_BYTES = 30 * 1024 * 1024
 SUPPORTED = ["pdf", "xlsx", "xls", "xlsm", "ods", "csv", "tsv", "txt"]
 
@@ -347,6 +347,21 @@ def parse_sales_pdf(data: bytes, name: str):
         if "每日銷售報表 - 依單品" not in full:
             raise ValueError("unsupported")
         period = extract_period_text(full)
+        # Jasper's text stream puts the print date before the period end on
+        # some pages. Read the two dates on the "日期起" header row instead.
+        page = pdf[0]
+        words = page.get_text("words")
+        row_axis = 0 if page.rotation in (90, 270) else 1
+        column_axis = 1 - row_axis
+        date_heading = next((w for w in words if w[4] == "日期起"), None)
+        if date_heading is not None:
+            header_dates = [w for w in words if DATE_DMY_RE.fullmatch(w[4])
+                            and abs(w[row_axis] - date_heading[row_axis]) <= 2.5]
+            header_dates.sort(key=lambda w: abs(w[column_axis] - date_heading[column_axis]))
+            if len(header_dates) >= 2:
+                start, end = to_iso(header_dates[0][4]), to_iso(header_dates[1][4])
+                if start and end and start <= end:
+                    period = {"start": start, "end": end}
         # The last page grand total is a stable audit anchor for this report family.
         mtotal = re.search(r"總計\s+([\d,]+)\s+([\d,]+)\s+([\d,]+)\s+(-?[\d,]+)\s+([\d,.]+)\s+([\d.]+)\s+([\d.]+)\s+([\d.]+)\s+([\d.]+)\s+([\d.]+)\s+([\d.]+)", full, re.S)
         source_total = None
