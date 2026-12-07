@@ -27,7 +27,7 @@ from odf.table import Table, TableRow, TableCell, CoveredTableCell
 from odf import teletype
 from odf.namespaces import TABLENS
 
-APP_VERSION = "4.4.1"
+APP_VERSION = "4.4.2"
 MAX_BYTES = 30 * 1024 * 1024
 SUPPORTED = ["pdf", "xlsx", "xls", "xlsm", "ods", "csv", "tsv", "txt"]
 
@@ -253,13 +253,16 @@ def parse_inventory_pdf(data: bytes, name: str):
                 flag = en = ""
                 for b in group:
                     lines = [x.strip() for x in str(b[4]).splitlines() if x.strip()]
-                    if "20" not in lines or not any(x in ("Y", "N") for x in lines):
+                    # The last value is the report's department number. These
+                    # reports cover any department (e.g. 20 or 24), so don't
+                    # mistake one department's code for part of the layout.
+                    if not lines or not re.fullmatch(r"\d{1,3}", lines[-1]) or not any(x in ("Y", "N") for x in lines):
                         continue
                     vs = [num(x) for x in lines if NUM_RE.fullmatch(x)]
-                    if len(vs) >= 4 and abs(vs[-1] - 20) < 1e-9:
+                    if len(vs) >= 4 and close(vs[-1], num(lines[-1]), 0):
                         unit, diff, stock_after = vs[-2], vs[-3], vs[-4]
                         flag = next((x for x in lines if x in ("Y", "N")), "")
-                        en = next((clean(x) for x in lines if not NUM_RE.fullmatch(x) and x not in ("Y", "N") and x != "20"), "")
+                        en = next((clean(x) for x in lines if not NUM_RE.fullmatch(x) and x not in ("Y", "N")), "")
                         break
                 if unit is None:
                     continue
@@ -272,7 +275,9 @@ def parse_inventory_pdf(data: bytes, name: str):
                             w[column_axis] - adjustment_heading[column_axis]))[4])
                         posting_date = to_iso(min(date_words, key=lambda w: abs(
                             w[column_axis] - posting_heading[column_axis]))[4])
-                waste = round(-amount, 2) if (reason.startswith("E-") or reason.startswith("B-")) and amount < 0 else None
+                # Positive stock adjustments reverse prior write-offs, so they
+                # must subtract from net waste instead of disappearing.
+                waste = round(-amount, 2) if reason.startswith(("E-", "B-")) else None
                 rows.append({
                     "date": adjustment_date, "sku": sku, "item": item or en or sku, "englishName": en or None,
                     "qty": None, "sales": None, "waste": waste, "clearance": None,
@@ -285,20 +290,50 @@ def parse_inventory_pdf(data: bytes, name: str):
                 })
         if not rows:
             raise ValueError("unparsed")
+        if raw != len(rows):
+            raise ValueError(f"庫存調整單辨識 {len(rows)}/{raw} 筆，完整度不足；本次資料未匯入。")
+        summary_words = pdf[-1].get_text("words")
+        summary_axis = 0 if pdf[-1].rotation in (90, 270) else 1
+        summary_column = 1 - summary_axis
+
+        def summary_number(label):
+            heading = next((w for w in summary_words if w[4] == label), None)
+            if heading is None:
+                return None
+            values = [w for w in summary_words if NUM_RE.fullmatch(w[4])
+                      and abs(w[summary_axis] - heading[summary_axis]) <= 1.5]
+            if not values:
+                return None
+            value = min(values, key=lambda w: abs(w[summary_column] - heading[summary_column]))
+            return num(value[4])
+
+        source_amount = summary_number("總調整金額")
+        source_count = summary_number("庫存差異筆數")
+        actual_amount = round(sum(r["adjustmentAmount"] for r in rows), 2)
+        if source_amount is None or source_count is None:
+            raise ValueError("庫存調整單缺少最後一頁總計，無法確認資料完整；本次資料未匯入。")
+        if not close(actual_amount, source_amount, .05):
+            raise ValueError("庫存調整單總金額與報表不符；本次資料未匯入。")
+        if not close(len(rows), source_count, 0):
+            raise ValueError("庫存調整單交易筆數與報表不符；本次資料未匯入。")
         math_ok = sum(1 for r in rows if close(r["adjustmentAmount"], r["adjustmentQty"] * r["unitCost"], .05))
+        if math_ok != len(rows):
+            raise ValueError(f"庫存調整單有 {len(rows) - math_ok} 筆金額與數量、進價不符；本次資料未匯入。")
         checks = [{
             "metric": "adjustment_amount_math",
-            "status": "passed" if math_ok == len(rows) else "partial",
+            "status": "passed",
             "matchedRows": math_ok,
             "totalRows": len(rows),
-        }]
+        }, vcheck("adjustment_amount_total", source_amount, actual_amount, .05),
+            vcheck("transaction_count", source_count, len(rows), 0)]
         validation = summarize_checks(checks, rawTransactionCount=raw, parsedTransactions=len(rows), coverage=round(len(rows) / raw, 4) if raw else 1)
         return {
             "ok": True, "documentType": "inventory_adjustment", "confidence": 1.0 if validation["status"] == "passed" else .95,
             "validation": validation, "rows": rows,
-            "meta": {"parser": "backend-pymupdf-inventory-v3", "reportType": "庫存調整單", "sourceType": "api-pdf", "sourceFile": name,
+            "meta": {"parser": "backend-pymupdf-inventory-v4", "reportType": "庫存調整單", "sourceType": "api-pdf", "sourceFile": name,
                      "pages": len(pdf), "parsedTransactions": len(rows), "rawTransactionCount": raw,
                      "coverage": round(len(rows) / raw, 4) if raw else 1, "adjustmentReasons": sorted(reasons),
+                     "sourceAdjustmentAmount": source_amount, "sourceTransactionCount": source_count,
                      "periodStart": period["start"], "periodEnd": period["end"]},
         }
     finally:
